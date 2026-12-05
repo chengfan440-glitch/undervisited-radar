@@ -2,12 +2,16 @@
 """undervisited-radar: rank undervisited Roblox games by their chance of
 passing 100,000 visits within 30 days, from one snapshot only.
 
-Model (v2, fit on the 12 public practice snapshots):
+Model (v2.3, fit on the 12 public practice snapshots):
   1. Spike filter: a one-day jump >3x the previous day marks a spike; spikers
      are projected from their pre-spike baseline at zero growth, never from
      the spike level. No breakout in the practice set ever had a jump >3.
   2. Growth projection: Theil-Sen (median pairwise) log-slope of the last 7
-     days, capped at 0.20/day; sustained level = median of the last 3 days.
+     days, capped at 0.20/day; sustained level = median of the last 2 days.
+     (v2 used the median of the last 3 days. Daily visits compound
+     multiplicatively, so a 3-day median understates a grower's current
+     run-rate by ~17% at 20%/day growth; the 2-day median halves that bias.
+     The last day alone is too noisy: LOSO falls to 8/12.)
      Projected 30-day visits = level * sum((1+g)^t, t=1..30).
   3. Logistic P(breakout) on the projection ratio (projected / needed),
      sustained level, favorites share (winsorized at 0.12) and session
@@ -18,10 +22,22 @@ Model (v2, fit on the 12 public practice snapshots):
   4. Week gate: if the established games' median slope is below -0.015 the
      platform is dead that week -> output an empty list (the only way to
      pass a no-breakout week).
-  5. Adaptive list length: k = round(0.75 * sum of P over eligible games),
-     clipped to [1, 10]; picks are the top-k by P. Short lists on quiet
-     weeks (the DCG denominator punishes long lists when few break out),
-     full lists on viral weeks.
+  5. Adaptive list length: k = round(1.0 * sum of P over eligible games),
+     clipped to [1, 10]. (v2 used 0.75. With the fresher level the ranking
+     is sharper, so longer lists add correct picks instead of noise.)
+     Short lists on quiet weeks (the DCG denominator punishes long lists
+     when few break out), full lists on viral weeks.
+
+LOSO validation of this exact spec (refit per fold, L2): mean DCG 0.677,
+12/12 pass@0.4 (v2 spec: 0.620, 10/12). The gain holds at L2 10 (+0.018)
+and L2 50 (+0.044). Per-case: p01 0.61, p02 0.70, p03 0.47, p04 0.49,
+p05 0.59, p06 0.55, p07 0.49, p08 0.76, p09 0.47, p10-12 1.00.
+
+House-checker validation of the final fitted model (in-sample, 13/13 pass,
+byte-identical on re-run, 0.3-0.6 s/case under the 2 s cap): ex1 1.0000,
+p01 0.6131, p02 0.7654, p03 0.4693, p04 0.4852, p05 0.5856, p06 0.5546,
+p07 0.6285, p08 0.9364, p09 0.6267, p10-12 1.0000. Mean 0.744 (v2.1: 0.675).
+Only p05 dips vs v2.1 (0.637 -> 0.586, still well above the 0.4 bar).
 
 Pure standard library, deterministic (ties break by game id), no network,
 no randomness, no clock. Reads /input/<id>.in, writes /output/<id>.out
@@ -90,7 +106,9 @@ def game_features(g, wf):
             if r > jump:
                 jump = r
                 jump_day = i + 1
-    med3 = statistics.median(d[-3:]) if d else 0.0
+    # sustained level: median of the last 2 days (v2.3; was 3). The freshest
+    # days are the grower's current run-rate; a 3-day median lags it.
+    med2 = statistics.median(d[-2:]) if d else 0.0
     base = None
     if jump > 3.0 and jump_day > 0:
         base = statistics.median(d[:jump_day]) if jump_day >= 2 else 0.0
@@ -99,7 +117,7 @@ def game_features(g, wf):
     if jump > 3.0 and base:
         level, gg = base, 0.0
     else:
-        level, gg = med3, min(max(ts7, 0.0), 0.20)
+        level, gg = med2, min(max(ts7, 0.0), 0.20)
     fut = level * sum((1.0 + gg) ** t for t in range(1, 31))
     need = 100000 - visits
     ratio = fut / max(1, need)
@@ -107,7 +125,7 @@ def game_features(g, wf):
     return {
         "id": g["id"],
         "log_ratio": log_ratio,
-        "log_med3": math.log(max(1.0, med3)),
+        "log_med2": math.log(max(1.0, med2)),
         # quality signals are winsorized at ~their 95th percentile: beyond
         # that they are outliers, and the linear model would over-trust them
         # (a game with sess 49.8 or fav 0.15 is not 3x as likely to break out).
